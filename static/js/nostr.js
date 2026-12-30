@@ -1,7 +1,7 @@
 // Città Nostr — Nostr relay pool + NIP-52 parsing.
-// Plain WebSocket, no libraries, read-only.
-// Every incoming event is verified (canonical id + BIP-340 signature,
-// see verify.js) before it reaches the app; invalid events are dropped.
+// Plain WebSocket, read-only. nostr-tools verifies every incoming event
+// (canonical id + BIP-340 signature) before it reaches the app; invalid events
+// are dropped.
 "use strict";
 
 const CALENDAR_KINDS = [31922, 31923];
@@ -62,9 +62,7 @@ class RelayPool {
       try { data = JSON.parse(msg.data); } catch { return; }
       if (data[0] === "EVENT" && String(data[1]).startsWith(this.subId)) {
         const ev = data[2];
-        if (this.seenIds.has(ev.id)) return;
-        this.seenIds.add(ev.id);
-        this._verifyAndEmit(ev, url);
+        this.ingest(ev, url);
       }
     };
 
@@ -77,14 +75,16 @@ class RelayPool {
     ws.onerror = () => ws.close();
   }
 
-  async _verifyAndEmit(ev, url) {
-    if (!(await verifyNostrEvent(ev))) {
+  ingest(ev, url) {
+    if (!ev || this.seenIds.has(ev.id)) return;
+    if (!NostrTools.verifyEvent(ev)) {
       this.rejected++;
       console.warn(`[cittanostr] dropped event with invalid id/signature ` +
                    `${String(ev.id).slice(0, 8)}… from ${url} ` +
                    `(${this.rejected} rejected total)`);
       return;
     }
+    this.seenIds.add(ev.id);
     if (CALENDAR_KINDS.includes(ev.kind)) {
       const node = parseCalendarEvent(ev);
       if (node) this.onEvent({ type: "event", node });

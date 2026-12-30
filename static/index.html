@@ -4,41 +4,52 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>città nostr — Bari</title>
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
-<link rel="stylesheet" href="/static/css/app.css?v=0.6.0">
+<link rel="stylesheet" href="/static/css/app.css?v=0.7.0">
 </head>
 <body>
 
 <header class="topbar">
   <div class="brand">
     <span class="brand-mark">città nostr</span>
-    <span class="brand-city" id="brand-name">Bari</span>
+    <span class="brand-city" id="brand-name"></span>
+    <span class="demo-label" hidden>Demo</span>
     <span class="brand-sub" data-i18n="tagline">eventi culturali · accessibilità</span>
   </div>
   <div class="topbar-right">
-    <button class="wallet-open" id="wallet-open" data-i18n="wallet">Portafoglio</button>
+    <a id="mode-switch" hidden></a>
+    <button disabled class="wallet-open" id="wallet-open" data-i18n="wallet">Portafoglio</button>
     <span class="relay-status" id="relay-status" title="relays">○ 0</span>
-    <button class="lang-toggle" id="lang-toggle" aria-label="Cambia lingua">EN</button>
+    <button class="lang-toggle" id="lang-toggle" data-i18n-label="language">EN</button>
   </div>
 </header>
 
-<main class="layout">
+<main class="layout list-only">
   <aside class="sidebar">
-    <section class="panel">
-      <h2 class="panel-title" data-i18n="filters_a11y">Accessibilità</h2>
+    <section class="demo-intro" hidden>
+      <strong data-i18n="demo_title"></strong>
+      <p data-i18n="demo_hint"></p>
+    </section>
+    <details class="panel" id="access-panel">
+      <summary class="panel-title">
+        <span data-i18n="filters_a11y">Accessibilità</span>
+        <span class="count" id="access-count"></span>
+      </summary>
       <div class="a11y-filters" id="a11y-filters"></div>
-    </section>
+    </details>
 
-    <section class="panel">
-      <h2 class="panel-title" data-i18n="filters_cat">Categorie</h2>
+    <details class="panel" id="category-panel">
+      <summary class="panel-title">
+        <span data-i18n="filters_cat">Categorie</span>
+        <span class="count" id="active-category"></span>
+      </summary>
       <div class="chip-row" id="category-chips"></div>
-    </section>
+    </details>
 
-    <section class="panel">
-      <h2 class="panel-title">
+    <details class="panel place-layers">
+      <summary class="panel-title">
         <span data-i18n="places">Luoghi</span>
         <span class="count" id="place-count">0</span>
-      </h2>
+      </summary>
       <div class="place-filters" id="place-type-filters"></div>
       <label class="a11y-check place-check ecash-row">
         <input type="checkbox" id="ecash-only-toggle">
@@ -48,12 +59,12 @@
         Nessun luogo ricevuto dai relay — pubblica i dati demo con il seeder
         (vedi README).
       </p>
-    </section>
+    </details>
 
     <section class="panel grow">
       <h2 class="panel-title">
         <span data-i18n="events">Eventi</span>
-        <span class="count" id="event-count">0</span>
+        <span class="count" id="event-count" aria-live="polite">0</span>
       </h2>
       <ol class="event-list" id="event-list"></ol>
       <div class="empty" id="empty-state" hidden>
@@ -64,12 +75,13 @@
   </aside>
 
   <section class="map-wrap">
-    <div id="map" role="application" aria-label="Mappa eventi"></div>
+    <div id="map" role="application" data-i18n-label="map"></div>
+    <p id="map-status" role="status" data-i18n="map_loading"></p>
 
     <!-- signature element: the temporal scrubber -->
-    <div class="time-scrubber" role="group" aria-label="Finestra temporale">
+    <div class="time-scrubber" role="group" aria-labelledby="time-caption">
       <label class="time-label" for="time-range">
-        <span class="time-eyebrow" data-i18n="when">Quando</span>
+        <span class="time-eyebrow" id="time-caption" data-i18n="when">Quando</span>
         <span class="time-readout" id="time-readout">entro 7 giorni</span>
       </label>
       <input type="range" id="time-range" min="1" max="31" step="1" value="7">
@@ -77,18 +89,49 @@
   </section>
 </main>
 
-<div class="modal" id="wallet-modal" hidden>
-  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="wallet-title">
+<dialog id="event-details" class="modal-card" aria-labelledby="event-title">
+  <div class="modal-head">
+    <h2 id="event-title"></h2>
+    <form method="dialog">
+      <button class="modal-close" data-i18n-label="close" autofocus>×</button>
+    </form>
+  </div>
+  <div class="popup-meta"></div>
+  <p class="popup-desc"></p>
+  <div class="event-badges"></div>
+  <div class="popup-publisher"></div>
+  <div class="popup-buy">
+    <button class="primary buy-btn"></button>
+    <button class="link-btn balance-btn" hidden></button>
+    <div class="invoice" hidden>
+      <p class="invoice-text"></p>
+      <div class="qr"></div>
+      <div class="invoice-actions">
+        <button class="primary practice-pay" data-i18n="practice_pay" hidden></button>
+        <a class="open-lightning" data-i18n="open_lightning"></a>
+        <button class="link-btn copy-invoice" data-i18n="copy_invoice"></button>
+      </div>
+      <p class="mint-notice"></p>
+    </div>
+    <div class="wallet-msg" role="status"></div>
+    <button class="link-btn show-ticket" data-i18n="show_ticket" hidden></button>
+  </div>
+</dialog>
+
+<dialog id="wallet-modal" class="modal-card" aria-labelledby="wallet-title">
     <div class="modal-head">
       <h2 id="wallet-title" data-i18n="wallet">Portafoglio</h2>
-      <button class="modal-close" id="wallet-close" aria-label="Chiudi">×</button>
+      <button class="modal-close" id="wallet-close" data-i18n-label="close">×</button>
     </div>
 
+    <p class="wallet-note" id="wallet-note"></p>
     <div class="wallet-balance-row">
       <span class="time-eyebrow" data-i18n="wallet_balance">Saldo</span>
       <span class="wallet-balance" id="wallet-balance">0 sat</span>
       <span class="wallet-balance-note" id="wallet-balance-note"></span>
     </div>
+
+    <p class="wallet-msg err" id="wallet-jobs" role="status"></p>
 
     <div id="wallet-tickets-section" hidden>
       <h3 class="panel-title" data-i18n="wallet_tickets">I miei biglietti</h3>
@@ -99,14 +142,15 @@
       <h3 class="panel-title" data-i18n="wallet_pending">Token in sospeso</h3>
       <ul class="mint-list" id="wallet-pending"></ul>
     </div>
+    <div class="wallet-msg" id="wallet-pending-result" role="status"></div>
 
     <h3 class="panel-title" data-i18n="wallet_mints">Mint della città</h3>
     <ul class="mint-list" id="wallet-mints"></ul>
 
     <h3 class="panel-title" data-i18n="wallet_receive">Ricevi token</h3>
-    <textarea id="wallet-token-input" rows="3"
+    <textarea data-i18n-label="wallet_receive" id="wallet-token-input" rows="3"
       data-i18n-placeholder="wallet_receive_hint"
-      placeholder="Incolla un token Cashu (cashuA…)"></textarea>
+      placeholder="Incolla un token Cashu (cashu…)"></textarea>
     <div class="wallet-actions">
       <button class="primary" id="wallet-receive-btn"
         data-i18n="wallet_receive_btn">Aggiungi al portafoglio</button>
@@ -115,32 +159,43 @@
 
     <h3 class="panel-title" data-i18n="wallet_send">Invia</h3>
     <div class="wallet-send-row">
-      <input type="number" id="wallet-send-amount" min="1" value="21"> sat
+      <input data-i18n-label="wallet_send" type="number" id="wallet-send-amount" min="1" value="21"> sat
       <button class="primary" id="wallet-send-btn"
         data-i18n="wallet_send_btn">Crea token</button>
     </div>
-    <div class="wallet-msg" id="wallet-send-result"></div>
+    <div class="wallet-msg" id="wallet-send-result" role="status"></div>
 
-    <p class="wallet-soon" data-i18n="wallet_soon">Sviluppo: avvia il mint locale e genera fondi con tools/cashu_cli.py (vedi README).</p>
-  </div>
-</div>
+    <h3 class="panel-title" data-i18n="cash_out"></h3>
+    <p class="wallet-note" data-i18n="cash_out_hint"></p>
+    <textarea data-i18n-label="cash_out" id="cash-out-invoice" rows="3" placeholder="lnbc…"></textarea>
+    <div class="wallet-actions">
+      <button class="primary" id="cash-out-btn" data-i18n="cash_out_btn"></button>
+      <button class="link-btn" id="practice-invoice" data-i18n="practice_invoice" hidden></button>
+    </div>
+    <div class="wallet-msg" id="cash-out-result" role="status"></div>
+
+</dialog>
 
 <template id="event-item-tpl">
-  <li class="event-item" tabindex="0">
-    <div class="event-when"></div>
-    <div class="event-main">
-      <div class="event-title"></div>
-      <div class="event-venue"></div>
-      <div class="event-badges"></div>
-    </div>
+  <li>
+    <button class="event-item" aria-haspopup="dialog">
+      <span class="event-when"></span>
+      <span class="event-main">
+        <span class="event-title"></span>
+        <span class="event-venue"></span>
+        <span class="event-badges"></span>
+      </span>
+    </button>
   </li>
 </template>
 
-<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
-<script src="/static/js/i18n.js?v=0.6.0"></script>
-<script src="/static/js/verify.js?v=0.6.0"></script>
-<script src="/static/js/nostr.js?v=0.6.0"></script>
-<script src="/static/js/wallet.js?v=0.6.0"></script>
-<script src="/static/js/app.js?v=0.6.0"></script>
+<script src="/static/js/i18n.js?v=0.7.0"></script>
+<script src="/static/vendor/nostr-tools-2.27.0.js"></script>
+<script src="/static/vendor/cashu-ts-4.15.0.js"></script>
+<script src="/static/vendor/qrcode-generator-2.0.4.js"></script>
+<script src="/static/js/nostr.js?v=0.7.0"></script>
+<script src="/static/js/wallet.js?v=0.7.0"></script>
+<script src="/static/js/demo_mint.js?v=0.7.0"></script>
+<script src="/static/js/app.js?v=0.7.0"></script>
 </body>
 </html>

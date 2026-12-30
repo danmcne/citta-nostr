@@ -23,8 +23,10 @@ import argparse
 import asyncio
 import json
 import secrets
-import time
+from collections.abc import Callable
+from datetime import datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import websockets
 from coincurve import PrivateKey
@@ -35,7 +37,6 @@ ROOT = Path(__file__).resolve().parent.parent
 KEYS_FILE = ROOT / "data" / "demo_keys.json"
 
 PLACE_KIND = 33888
-NOW = int(time.time())
 
 
 # ------------------------------------------------------------------ keys
@@ -63,7 +64,7 @@ def xonly_pubkey(sk: PrivateKey) -> str:
 def sign_event(sk: PrivateKey, kind: int, tags: list, content: str,
                created_at: int | None = None) -> dict:
     pubkey = xonly_pubkey(sk)
-    created_at = created_at or int(time.time())
+    created_at = created_at or int(datetime.now().timestamp())
     eid = event_id(pubkey, created_at, kind, tags, content)
     return {"id": eid, "pubkey": pubkey, "created_at": created_at,
             "kind": kind, "tags": tags, "content": content,
@@ -93,12 +94,16 @@ def build_profile(sk: PrivateKey, city: dict, ent: dict, role: str) -> dict:
     return sign_event(sk, 0, [], json.dumps(content, ensure_ascii=False))
 
 
-def build_org_events(sk: PrivateKey, city: dict, org: dict) -> list[dict]:
+def build_org_events(sk: PrivateKey, city: dict, org: dict, now: datetime
+                     ) -> list[dict]:
+    """`day` counts from today and `time` is the city's local time."""
     out = []
     for i, ev in enumerate(org.get("events", [])):
         lat = ev.get("lat", org["lat"])
         lng = ev.get("lng", org["lng"])
-        start = NOW + int(ev["offsetH"] * 3600)
+        start = int(datetime.combine(
+            now.date() + timedelta(days=ev["day"]),
+            time.fromisoformat(ev["time"]), now.tzinfo).timestamp())
         end = start + int(ev["durationH"] * 3600)
         tags = [
             ["d", stable_d(city["id"], org["id"], str(i))],
@@ -134,6 +139,28 @@ def build_place(sk: PrivateKey, city: dict, m: dict) -> dict:
         *[["ecash", url] for url in mints],
     ]
     return sign_event(sk, PLACE_KIND, tags, m.get("about", ""))
+
+
+def build_batch(city: dict, demo: dict, signer: Callable[[str], PrivateKey]
+                ) -> tuple[list[dict], list[str], list[str]]:
+    """Build one signed dataset with dates relative to this request."""
+    now = datetime.now(ZoneInfo(city["timezone"]))
+    batch: list[dict] = []
+    org_pubkeys, place_pubkeys = [], []
+
+    for org in demo["organizations"]:
+        sk = signer(org["id"])
+        org_pubkeys.append(xonly_pubkey(sk))
+        batch.append(build_profile(sk, city, org, "organization"))
+        batch.extend(build_org_events(sk, city, org, now))
+
+    for m in demo["places"]:
+        sk = signer(m["id"])
+        place_pubkeys.append(xonly_pubkey(sk))
+        batch.append(build_profile(sk, city, m, m.get("type", "merchant")))
+        batch.append(build_place(sk, city, m))
+
+    return batch, org_pubkeys, place_pubkeys
 
 
 # ------------------------------------------------------------------ publish
@@ -182,20 +209,8 @@ async def main() -> None:
                        f"{args.city}.demo.json").read_text())
     keys = load_keys()
 
-    batch: list[dict] = []
-    org_pubkeys, place_pubkeys = [], []
-
-    for org in demo["organizations"]:
-        sk = key_for(keys, org["id"])
-        org_pubkeys.append(xonly_pubkey(sk))
-        batch.append(build_profile(sk, city, org, "organization"))
-        batch.extend(build_org_events(sk, city, org))
-
-    for m in demo["places"]:
-        sk = key_for(keys, m["id"])
-        place_pubkeys.append(xonly_pubkey(sk))
-        batch.append(build_profile(sk, city, m, m.get("type", "merchant")))
-        batch.append(build_place(sk, city, m))
+    batch, org_pubkeys, place_pubkeys = build_batch(
+        city, demo, lambda entity_id: key_for(keys, entity_id))
 
     print("entities:")
     for kind_name, ents, pks in (("org", demo["organizations"], org_pubkeys),

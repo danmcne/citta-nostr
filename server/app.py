@@ -9,10 +9,11 @@ Run:
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -22,15 +23,27 @@ ROOT = Path(__file__).resolve().parent.parent
 CITIES_DIR = ROOT / "config" / "cities"
 STATIC_DIR = ROOT / "static"
 
-app = FastAPI(title="Città Nostr", version="0.6.0")
+app = FastAPI(title="Città Nostr", version="0.7.0")
+LIVE_CITY = os.environ.get("CITTANOSTR_CITY")
+if not LIVE_CITY:
+    from coincurve import PrivateKey
+    from tools import seed_events
 
 
 # ------------------------------------------------------------------ config
+
+def is_city_profile(path: Path) -> bool:
+    """Demo datasets share the configuration directory with city profiles."""
+    return (not path.name.endswith(".demo.json") and path.is_file()
+            and path.resolve().parent == CITIES_DIR.resolve())
+
 
 @app.get("/api/cities")
 def list_cities() -> list[dict]:
     out = []
     for path in sorted(CITIES_DIR.glob("*.json")):
+        if not is_city_profile(path):
+            continue
         c = json.loads(path.read_text())
         out.append({"id": c["id"], "name": c["name"],
                     "displayName": c["branding"]["displayName"]})
@@ -40,9 +53,32 @@ def list_cities() -> list[dict]:
 @app.get("/api/cities/{city_id}")
 def get_city(city_id: str) -> dict:
     path = CITIES_DIR / f"{city_id}.json"
-    if not path.is_file() or path.resolve().parent != CITIES_DIR.resolve():
+    if not is_city_profile(path):
         raise HTTPException(404, "unknown city")
     return json.loads(path.read_text())
+
+
+@app.get("/api/home")
+def home(response: Response) -> dict:
+    """The default install opens a private, freshly dated Bari demonstration."""
+    response.headers["Cache-Control"] = "no-store"
+    if LIVE_CITY:
+        return get_city(LIVE_CITY)
+
+    city = get_city("bari")
+    city["relays"] = []
+    city["mints"] = ["https://practice-mint.invalid"]   # runs in the page
+    path = CITIES_DIR / "bari.demo.json"
+    try:
+        dataset = json.loads(path.read_text())
+        events, publishers, places = seed_events.build_batch(
+            city, dataset, lambda _: PrivateKey())
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(503, f"Check config/cities/{path.name}: "
+                                 f"{getattr(exc, 'strerror', None) or exc}") from exc
+    city.update(trustedPublishers=publishers, trustedPlaces=places,
+                demoEvents=events)
+    return city
 
 
 # ------------------------------------------------------------------ events

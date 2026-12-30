@@ -1,343 +1,366 @@
-// Città Nostr — Cashu wallet (Phase 2, step 2: real BDHKE).
+// Città Nostr — Cashu wallet.
 //
-// The wallet now performs the actual Cashu protocol against a mint:
-//   redeem(token)  NUT-03 swap — claims a received token (the mint marks the
-//                  old proofs spent and issues fresh ones bound to us)
-//   send(amount)   selects proofs, swaps for exact denominations + change,
-//                  returns an encoded token to hand to the payee
-//   balance()      sum of CLAIMED proofs, per mint
+// cashu-ts speaks the protocol; this file decides what to keep. Cashu tokens
+// are bearer money, so each operation is saved as a "job" before the mint hears
+// of it, and is removed only once its outcome is known. After a lost reply or a
+// closed page, resume() asks the mint what happened instead of guessing.
 //
-// Elliptic-curve primitives (pointAdd/pointMul/liftX/sha256/…) come from
-// verify.js, which must be loaded first.
-//
-// Still TODO (documented): DLEQ verification (NUT-12) — we trust the mint's
-// signatures without checking the discrete-log equality proof; P2PK-locked
-// tokens (NUT-11) so intercepted tickets can't be redeemed by a thief;
-// melt/Lightning (NUT-05); cashuB/V4 tokens.
+//   requestTicket  a Lightning invoice; once paid it becomes a ticket (NUT-04)
+//   receive        claim a token, or a ticket at the door (NUT-03)
+//   send           make a token, or a ticket, from the balance (NUT-03)
+//   cashOut        pay a Lightning invoice from the balance (NUT-05)
 "use strict";
 
 const WALLET_STORE_KEY = "cittanostr.wallet.v2";
 const WALLET_STORE_KEY_V1 = "cittanostr.wallet.v1";
-const CASHU_DOMAIN = "Secp256k1_HashToCurve_Cashu_";
+const DAY = 86400;
 
-// ------------------------------------------------------------ EC extras
+// A payment that outlasts this stays saved and is checked again later.
+cashuts.setGlobalRequestOptions({ requestTimeout: 30000 });
 
-function pointNeg([X, Y, Z]) { return [X, mod(-Y, EC.p), Z]; }
+const browserStore = {
+  load() {
+    const data = JSON.parse(localStorage.getItem(WALLET_STORE_KEY));
+    if (data) return data;
+    // v1 kept unredeemed pasted tokens
+    const v1 = JSON.parse(localStorage.getItem(WALLET_STORE_KEY_V1));
+    return { pending: (v1?.tokens || []).map(token => token.encoded) };
+  },
+  save(data) {
+    localStorage.setItem(WALLET_STORE_KEY, JSON.stringify(data));
+    localStorage.removeItem(WALLET_STORE_KEY_V1);
+  },
+};
 
-function serPoint(P) {            // Jacobian -> compressed hex
-  const a = toAffine(P);
-  if (!a) throw new Error("point at infinity");
-  return ((a[1] & 1n) ? "03" : "02") + a[0].toString(16).padStart(64, "0");
+function memoryStore() {
+  let saved = null;
+  return { load: () => structuredClone(saved),
+           save: data => { saved = structuredClone(data); } };
 }
 
-function parsePoint(hex) {        // compressed hex -> Jacobian
-  if (!/^0[23][0-9a-fA-F]{64}$/.test(hex)) throw new Error("bad point");
-  const P = liftX(BigInt("0x" + hex.slice(2)));   // even-y point
-  if (!P) throw new Error("not on curve");
-  return hex.startsWith("03") ? pointNeg(P) : P;
-}
+const trimUrl = url => url.replace(/\/+$/, "");
+const plain = proofs => cashuts.serializeProofs(proofs).map(p => JSON.parse(p));
+const total = proofs => proofs.reduce((sum, p) => sum + p.amount, 0);
+const nowSeconds = () => Math.floor(Date.now() / 1000);
 
-function randScalar() {
-  const b = new Uint8Array(32);
-  crypto.getRandomValues(b);
-  const r = bytesToBigInt(b) % EC.n;
-  return r === 0n ? 1n : r;
-}
+/** The mint answered, and the answer was no. Anything else is "don't know". */
+const refused = error => cashuts.isMintOperationError(error) ||
+                         error instanceof cashuts.StaleKeysetError;
 
-/** NUT-00 hash_to_curve: secret bytes -> curve point (even y via 02-parse). */
-async function hashToCurve(msgBytes) {
-  const sep = utf8(CASHU_DOMAIN);
-  const pre = new Uint8Array(sep.length + msgBytes.length);
-  pre.set(sep); pre.set(msgBytes, sep.length);
-  const msgHash = await sha256(pre);
-  const buf = new Uint8Array(36);
-  buf.set(msgHash);
-  for (let counter = 0; counter < 65536; counter++) {
-    buf[32] =  counter        & 0xff;   // 4-byte little-endian counter
-    buf[33] = (counter >>  8) & 0xff;
-    buf[34] = (counter >> 16) & 0xff;
-    buf[35] = (counter >> 24) & 0xff;
-    const h = await sha256(buf);
-    const P = liftX(bytesToBigInt(h));  // == parsing "02" + h
-    if (P) return P;
-  }
-  throw new Error("no curve point found");
-}
+const alreadySpent = error => error.code === 11001;
 
-function splitAmount(n) {
-  const out = []; let bit = 1n;
-  for (let v = BigInt(n); v > 0n; v >>= 1n, bit <<= 1n) {
-    if (v & 1n) out.push(Number(bit));
-  }
-  return out;
-}
-
-// ------------------------------------------------------------ token codec
-
-function encodeCashuToken(mint, proofs, unit = "sat", memo = "") {
-  const obj = { token: [{ mint, proofs }], unit };
-  if (memo) obj.memo = memo;
-  const bytes = utf8(JSON.stringify(obj));
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return "cashuA" + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_")
-                             .replace(/=+$/, "");
-}
-
-function decodeCashuToken(encoded) {
-  const s = (encoded || "").trim();
-  if (s.startsWith("cashuB")) {
-    throw new Error("V4 (cashuB) tokens not supported yet — V3 only");
-  }
-  if (!s.startsWith("cashuA")) {
-    throw new Error("not a Cashu token (must start with cashuA)");
-  }
-  let b64 = s.slice(6).replace(/-/g, "+").replace(/_/g, "/");
-  while (b64.length % 4) b64 += "=";
-  let obj;
-  try {
-    obj = JSON.parse(new TextDecoder().decode(
-      Uint8Array.from(atob(b64), c => c.charCodeAt(0))));
-  } catch { throw new Error("token is not valid base64/JSON"); }
-  const entry = obj.token && obj.token[0];
-  if (!entry || !Array.isArray(entry.proofs) || !entry.mint) {
-    throw new Error("token has no proofs/mint");
-  }
-  const amount = entry.proofs.reduce((a, p) => a + (p.amount || 0), 0);
-  return { mint: entry.mint.replace(/\/$/, ""), unit: obj.unit || "sat",
-           memo: obj.memo || "", amount, proofs: entry.proofs };
-}
-
-// ------------------------------------------------------------ provider
-
-/* eslint-disable no-unused-vars */
-class WalletProvider {
-  async balance() { throw new Error("not implemented"); }
-  async receive(encoded) { throw new Error("not implemented"); }
-  async send(amount) { throw new Error("not implemented"); }
-  async pay(invoice) { throw new Error("not implemented"); }
-}
-
-class CashuWalletProvider extends WalletProvider {
-  constructor(mints) {
-    super();
-    this.mints = (mints || []).map(u => u.replace(/\/$/, ""));
-    this._keysets = new Map();    // mint -> {id, fee, keys: Map(amount->point)}
+class CashuWallet {
+  /**
+   * @param {string[]} mints
+   * @param {object} [options]
+   * @param {Function} [options.request]  replaces fetch() (the practice mint)
+   * @param {object} [options.store]
+   */
+  constructor(mints, { request, store = browserStore } = {}) {
+    this.mints = (mints || []).map(trimUrl);
+    this.request = request;
+    this.store = store;
+    this.opened = new Map();       // mint url -> cashu-ts Wallet
   }
 
   // -------------------------------------------------------- storage
 
-  _load() {
-    let st;
-    try { st = JSON.parse(localStorage.getItem(WALLET_STORE_KEY)); } catch {}
-    if (!st) {
-      st = { proofs: {}, tickets: [], pending: [] };
-      // migrate v1: unredeemed pasted tokens become "pending"
-      try {
-        const v1 = JSON.parse(localStorage.getItem(WALLET_STORE_KEY_V1));
-        if (v1 && Array.isArray(v1.tokens)) {
-          st.pending = v1.tokens.map(t => t.encoded);
-          localStorage.removeItem(WALLET_STORE_KEY_V1);
-        }
-      } catch {}
-      this._save(st);
-    }
-    return st;
+  _data() {
+    return { proofs: {}, tickets: [], pending: [], jobs: [], ...this.store.load() };
   }
 
-  _save(st) { localStorage.setItem(WALLET_STORE_KEY, JSON.stringify(st)); }
+  /** One synchronous read-modify-write, so concurrent operations cannot
+      overwrite each other. Nothing is saved if `edit` throws. */
+  _change(edit) {
+    const data = this._data();
+    const result = edit(data);
+    this.store.save(data);
+    return result;
+  }
 
-  // -------------------------------------------------------- mint info
+  _held(mint) { return this._data().proofs[mint] || []; }
+
+  /** Save a job, moving the proofs it will spend out of the balance. */
+  _begin(job, spending = []) {
+    return this._change(data => {
+      const secrets = new Set(spending.map(p => p.secret));
+      const held = data.proofs[job.mint] || [];
+      const rest = held.filter(p => !secrets.has(p.secret));
+      if (held.length - rest.length !== secrets.size) throw new Error(t("wallet_changed"));
+      data.proofs[job.mint] = rest;
+      const saved = { id: crypto.randomUUID(), created: nowSeconds(), ...job };
+      data.jobs.push(saved);
+      return saved;
+    });
+  }
+
+  /** Remove a finished job and record its result in the same write. */
+  _end(job, record = () => {}) {
+    this._change(data => {
+      data.jobs = data.jobs.filter(j => j.id !== job.id);
+      data.proofs[job.mint] ||= [];
+      record(data, data.proofs[job.mint]);
+    });
+  }
+
+  // -------------------------------------------------------- reading
+
+  balance() {
+    const perMint = this.mints.map(mint => ({ mint, amount: total(this._held(mint)) }))
+      .filter(entry => entry.amount > 0);
+    return { amount: total(perMint), perMint };
+  }
+
+  tickets() { return this._data().tickets; }
+  pending() { return this._data().pending; }
+  jobs() { return this._data().jobs; }
+
+  /** An unpaid invoice for this event at this price that can still be paid. */
+  openInvoice(eventKey, amount) {
+    return this.jobs().find(job => job.kind === "ticket" && job.ticket.eventKey === eventKey &&
+      job.amount === amount && !this.expired(job));
+  }
+
+  expired(job) { return Boolean(job.expiry) && job.expiry <= nowSeconds(); }
+
+  // -------------------------------------------------------- mint access
+
+  async _open(url) {
+    let wallet = this.opened.get(url);
+    if (!wallet) {
+      wallet = new cashuts.Wallet(
+        new cashuts.Mint(url, { customRequest: this.request }), { unit: "sat" });
+      await wallet.loadMint();
+      this.opened.set(url, wallet);
+    }
+    return wallet;
+  }
+
+  /** What the mint says about itself. Test mints say here that they are one. */
+  _notice(wallet) {
+    const { description, motd } = wallet.getMintInfo();
+    return [description, motd].filter(Boolean).join(" ");
+  }
 
   async mintInfo() {
-    return Promise.all(this.mints.map(async (url) => {
+    return Promise.all(this.mints.map(async url => {
       try {
-        const res = await this._fetch(url + "/v1/info");
-        const info = await res.json();
-        return { url, ok: true, name: info.name || url,
-                 version: info.version || "" };
-      } catch (e) {
-        return { url, ok: false, error: String(e.message || e) };
+        const wallet = await this._open(url);
+        const { name, version } = wallet.getMintInfo();
+        return { url, ok: true, name: name || url, version: version || "",
+                 notice: this._notice(wallet) };
+      } catch (error) {
+        return { url, ok: false, error: error.message };
       }
     }));
   }
 
-  async _fetch(url, body) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
-    try {
-      const res = await fetch(url, body ? {
-        method: "POST", signal: ctrl.signal,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      } : { signal: ctrl.signal });
-      if (!res.ok) {
-        let detail = `HTTP ${res.status}`;
-        try { detail = (await res.json()).detail || detail; } catch {}
-        throw new Error(detail);
-      }
-      return res;
-    } finally { clearTimeout(timer); }
-  }
+  // -------------------------------------------------------- operations
 
-  async _keyset(mint) {
-    if (this._keysets.has(mint)) return this._keysets.get(mint);
-    const ks = (await (await this._fetch(mint + "/v1/keysets")).json())
-      .keysets.find(k => k.active && k.unit === "sat");
-    if (!ks) throw new Error("mint has no active sat keyset");
-    const keys = (await (await this._fetch(`${mint}/v1/keys/${ks.id}`))
-      .json()).keysets[0].keys;
-    const map = new Map();
-    for (const [amt, pk] of Object.entries(keys)) {
-      map.set(Number(amt), parsePoint(pk));
+  /** Ask for a Lightning invoice. Returns the saved job; run() it until paid. */
+  async requestTicket(event) {
+    const ticket = this._ticketFor(event);
+    let failure = new Error(t("wallet_no_mints"));
+    for (const mint of this.mints) {
+      let wallet;
+      try { wallet = await this._open(mint); } catch (error) { failure = error; continue; }
+      const { quote, request, expiry } = await wallet.createMintQuoteBolt11(ticket.amount);
+      return this._begin({ kind: "ticket", mint, quote, request, expiry,
+                           amount: ticket.amount, ticket, notice: this._notice(wallet) });
     }
-    const out = { id: ks.id, fee: ks.input_fee_ppk || 0, keys: map };
-    this._keysets.set(mint, out);
-    return out;
+    throw failure;
   }
 
-  // -------------------------------------------------------- BDHKE swap
+  async receive(token) {
+    const text = token.trim();
+    const { mint: url, unit, memo } = cashuts.getTokenMetadata(text);
+    const mint = trimUrl(url);
+    if (unit !== "sat") throw new Error(t("single_mint"));
+    if (!this.mints.includes(mint)) throw new Error(t("wrong_mint"));
+    const wallet = await this._open(mint);
+    const preview = await wallet.prepareSwapToReceive(text);
+    const job = this._begin({ kind: "swap", mint, token: text,
+      preview: cashuts.serializeSwapPreview(preview) });
+    return { ...await this.run(job.id), memo };
+  }
 
-  /** Build blinded messages for `amount`; returns {outputs, pending}. */
-  async _makeOutputs(amount, ksId) {
-    const outputs = [], pending = [];
-    for (const amt of splitAmount(amount)) {
-      const secretBytes = new Uint8Array(32);
-      crypto.getRandomValues(secretBytes);
-      const secret = bytesToHex(secretBytes);    // secret is the hex STRING
-      const r = randScalar();
-      const Y = await hashToCurve(utf8(secret));
-      const B_ = pointAdd(Y, pointMul(G, r));
-      outputs.push({ amount: amt, id: ksId, B_: serPoint(B_) });
-      pending.push({ secret, r, amount: amt });
+  /** Make a token worth `amount`. With `event`, keep it as a ticket instead. */
+  async send(amount, event = null) {
+    if (!Number.isInteger(amount) || amount <= 0) throw new Error(t("bad_amount"));
+    const mint = this.mints.find(url => total(this._held(url)) >= amount);
+    if (!mint) throw new Error(t("balance_short"));
+    const wallet = await this._open(mint);
+    const preview = await wallet.prepareSwapToSend(amount, this._held(mint));
+    return this.run(this._begin({ kind: "swap", mint, ticket: event && this._ticketFor(event),
+      preview: cashuts.serializeSwapPreview(preview) }, preview.inputs).id);
+  }
+
+  async cashOut(invoice) {
+    const mint = this.mints.find(url => total(this._held(url)) > 0);
+    if (!mint) throw new Error(t("wallet_empty"));
+    const wallet = await this._open(mint);
+    // Without NUT-08 the mint would keep whatever the inputs overpay.
+    if (!wallet.getMintInfo().isSupported(8).supported) throw new Error(t("no_change"));
+    const quote = await wallet.createMeltQuoteBolt11(
+      invoice.trim().replace(/^lightning:/i, ""));
+    const held = this._held(mint);
+    const reserve = quote.fee_reserve;
+    const { send } = wallet.selectProofsToSend(held, quote.amount.add(reserve), true);
+    if (!send.length) {
+      const fees = reserve.add(wallet.getFeesForProofs(held)).toNumber();
+      throw new Error(t("cash_out_short")(Math.max(0, total(held) - fees)));
     }
-    return { outputs, pending };
+    const preview = await wallet.prepareMelt("bolt11", quote, send);
+    const job = this._begin({ kind: "payout", mint, quote: quote.quote,
+      amount: quote.amount.toNumber(), inputs: plain(send),
+      outputs: preview.outputData.map(o => cashuts.OutputData.serialize(o)) }, send);
+    return this.run(job.id, preview);
   }
 
-  _unblind(signatures, pending, ks) {
-    return signatures.map((sig, i) => {
-      const { secret, r, amount } = pending[i];
-      if (sig.amount !== amount) throw new Error("mint reordered outputs");
-      const K = ks.keys.get(amount);
-      if (!K) throw new Error(`mint has no key for ${amount}`);
-      const C_ = parsePoint(sig.C_);
-      const C = pointAdd(C_, pointNeg(pointMul(K, r)));
-      return { amount, id: ks.id, secret, C: serPoint(C) };
+  /** Finish whatever earlier visits left undone. Returns the jobs' problems. */
+  async resume() {
+    const problems = [];
+    for (const job of this.jobs()) {
+      try { await this.run(job.id); } catch (error) { problems.push(error); }
+    }
+    return problems;
+  }
+
+  /** Take one saved job as far as the mint allows. Returns its result, or null
+      while it waits. The lock keeps two tabs from doing the same job. */
+  run(id, preview) {
+    return navigator.locks.request(`cittanostr.${id}`, async () => {
+      const job = this.jobs().find(j => j.id === id);
+      if (!job) return null;
+      const wallet = await this._open(job.mint);
+      if (job.kind === "ticket") return this._runTicket(wallet, job);
+      if (job.kind === "payout") return this._runPayout(wallet, job, preview);
+      return this._runSwap(wallet, job);
     });
   }
 
-  _fee(ks, numInputs) {
-    return Math.floor((ks.fee * numInputs + 999) / 1000);
-  }
+  // -------------------------------------------------------- jobs
 
-  /** NUT-03: swap `inputs` at `mint` into fresh proofs for amounts
-      [keepAmount, sendAmount?]. Returns {kept, sent}. */
-  async _swap(mint, inputs, sendAmount = 0) {
-    const ks = await this._keyset(mint);
-    const inSum = inputs.reduce((a, p) => a + p.amount, 0);
-    const fee = this._fee(ks, inputs.length);
-    const keepAmount = inSum - fee - sendAmount;
-    if (keepAmount < 0) throw new Error("insufficient amount after fees");
-
-    const sendPart = sendAmount ? await this._makeOutputs(sendAmount, ks.id)
-                                : { outputs: [], pending: [] };
-    const keepPart = keepAmount ? await this._makeOutputs(keepAmount, ks.id)
-                                : { outputs: [], pending: [] };
-    const outputs = [...sendPart.outputs, ...keepPart.outputs];
-    const pending = [...sendPart.pending, ...keepPart.pending];
-
-    const res = await this._fetch(mint + "/v1/swap", { inputs, outputs });
-    const sigs = (await res.json()).signatures;
-    if (!Array.isArray(sigs) || sigs.length !== outputs.length) {
-      throw new Error("mint returned malformed signatures");
+  async _runTicket(wallet, job) {
+    const quote = await wallet.checkMintQuoteBolt11(job.quote);
+    if (quote.state === "UNPAID") {
+      if (job.expiry && nowSeconds() > job.expiry + DAY) this._end(job);
+      return null;
     }
-    const proofs = this._unblind(sigs, pending, ks);
-    return { sent: proofs.slice(0, sendPart.outputs.length),
-             kept: proofs.slice(sendPart.outputs.length) };
-  }
-
-  // -------------------------------------------------------- operations
-
-  /** Claim a received token: swap it so the proofs become ours. */
-  async receive(encoded) {
-    const tok = decodeCashuToken(encoded);
-    const { kept } = await this._swap(tok.mint, tok.proofs, 0);
-    const st = this._load();
-    st.proofs[tok.mint] = [...(st.proofs[tok.mint] || []), ...kept];
-    this._save(st);
-    const amount = kept.reduce((a, p) => a + p.amount, 0);
-    return { ...tok, amount, redeemed: true };
-  }
-
-  /** Create a token worth `amount`, taking change automatically.
-      Returns {encoded, mint, amount}. */
-  async send(amount, memo = "") {
-    if (!Number.isInteger(amount) || amount <= 0) {
-      throw new Error("invalid amount");
+    let proofs;
+    if (quote.state === "PAID") {
+      const outputs = job.outputs?.map(o => cashuts.OutputData.deserialize(o));
+      const preview = await wallet.prepareMint("bolt11", job.amount, quote, undefined,
+        outputs && { type: "custom", data: outputs });
+      this._setOutputs(job, preview.outputData.map(o => cashuts.OutputData.serialize(o)));
+      try {
+        proofs = await wallet.completeMint(preview);
+      } catch (error) {
+        // New keys at the mint: these outputs were never signed, so drop them.
+        if (error instanceof cashuts.StaleKeysetError) this._setOutputs(job, undefined);
+        throw error;
+      }
+    } else {
+      proofs = await this._restore(wallet, job.outputs);
     }
-    const st = this._load();
-    // pick the first mint with sufficient balance (proofs never mix mints)
-    const mint = Object.keys(st.proofs).find(m =>
-      (st.proofs[m] || []).reduce((a, p) => a + p.amount, 0) >= amount);
-    if (!mint) throw new Error("insufficient balance on any single mint");
-
-    // greedy largest-first selection
-    const avail = [...st.proofs[mint]].sort((a, b) => b.amount - a.amount);
-    const inputs = [];
-    let sum = 0;
-    for (const p of avail) {
-      if (sum >= amount) break;
-      inputs.push(p); sum += p.amount;
-    }
-    const { sent, kept } = await this._swap(mint, inputs, amount);
-    // remove spent inputs, keep change — only after the mint accepted
-    const spent = new Set(inputs.map(p => p.secret));
-    st.proofs[mint] = [...st.proofs[mint].filter(p => !spent.has(p.secret)),
-                       ...kept];
-    this._save(st);
-    return { encoded: encodeCashuToken(mint, sent, "sat", memo),
-             mint, amount };
-  }
-
-  async balance() {
-    const st = this._load();
-    const perMint = Object.entries(st.proofs).map(([mint, proofs]) => ({
-      mint, amount: proofs.reduce((a, p) => a + p.amount, 0),
-    })).filter(x => x.amount > 0);
-    return { amount: perMint.reduce((a, m) => a + m.amount, 0),
-             unit: "sat", redeemed: true, perMint,
-             pending: this._load().pending.length };
-  }
-
-  // -------------------------------------------------------- tickets
-
-  async buyTicket(eventNode) {
-    const price = eventNode.price;
-    if (!price) throw new Error("event has no price");
-    const { encoded, mint } = await this.send(price.amount,
-      `ticket:${eventNode.d}`);
-    const st = this._load();
-    const ticket = {
-      eventKey: `${eventNode.kind}:${eventNode.pubkey}:${eventNode.d}`,
-      title: eventNode.title,
-      start: eventNode.start,
-      amount: price.amount,
-      unit: price.unit,
-      mint,
-      token: encoded,
-      purchasedAt: Date.now(),
-    };
-    st.tickets.push(ticket);
-    this._save(st);
+    if (total(plain(proofs)) !== job.amount) throw new Error(t("restore_failed"));
+    const ticket = { ...job.ticket, id: job.id, mint: job.mint,
+                     token: this._encode(job.mint, proofs, job.ticket) };
+    this._end(job, data => data.tickets.push(ticket));
     return ticket;
   }
 
-  listTickets() { return this._load().tickets; }
-  listPending() { return this._load().pending; }
+  _setOutputs(job, outputs) {
+    this._change(data => { data.jobs.find(j => j.id === job.id).outputs = outputs; });
+  }
 
-  removePending(encoded) {
-    const st = this._load();
-    st.pending = st.pending.filter(e => e !== encoded);
-    this._save(st);
+  async _runSwap(wallet, job) {
+    const preview = cashuts.deserializeSwapPreview(job.preview);
+    let keep, send;
+    try {
+      ({ keep, send } = await wallet.completeSwap(preview));
+    } catch (error) {
+      if (!refused(error)) throw error;
+      // "Already spent" may be our own earlier request, whose reply was lost.
+      keep = await this._restore(wallet, job.preview.keepOutputs);
+      send = await this._restore(wallet, job.preview.sendOutputs);
+      if (!keep.length && !send.length) {
+        await this._cancel(wallet, job, preview.inputs, error);
+        throw error;
+      }
+    }
+    const token = send.length ? this._encode(job.mint, send, job.ticket) : null;
+    this._end(job, (data, held) => {
+      held.push(...plain(keep));
+      if (job.ticket) data.tickets.push({ ...job.ticket, id: job.id, mint: job.mint, token });
+      else if (token) data.pending.push(token);
+      if (job.token) this._used(data, job.token);
+    });
+    return { amount: total(plain(token ? send : keep)), token };
+  }
+
+  async _runPayout(wallet, job, preview) {
+    let refusal = new Error(t("cash_out_failed"));
+    if (preview) {                 // the payment is requested once, never repeated
+      try {
+        const { quote, change } = await wallet.completeMelt(preview);
+        if (quote.state === "PAID") return this._endPayout(job, change);
+      } catch (error) {
+        if (!refused(error)) throw error;
+        refusal = error;
+      }
+    }
+    const { state } = await wallet.checkMeltQuoteBolt11(job.quote);
+    if (state === "PAID") return this._endPayout(job, await this._restore(wallet, job.outputs));
+    if (state === "PENDING") return null;
+    await this._cancel(wallet, job, job.inputs, refusal);
+    throw refusal;
+  }
+
+  _endPayout(job, change) {
+    this._end(job, (data, held) => held.push(...plain(change)));
+    return { amount: job.amount };
+  }
+
+  /** The mint did not do it: put back what it still counts as unspent. */
+  async _cancel(wallet, job, inputs, error) {
+    const states = await wallet.checkProofsStates(inputs);
+    if (states.some(s => s.state === "PENDING")) throw new Error(t("payment_pending"));
+    const unspent = inputs.filter((_, i) => states[i].state === "UNSPENT");
+    this._end(job, (data, held) => {
+      if (!job.token) held.push(...plain(unspent));
+      else if (alreadySpent(error)) this._used(data, job.token);
+      else if (!cashuts.isMintOperationError(error)) data.pending.push(job.token);
+    });
+  }
+
+  /** Rebuild the proofs the mint already signed for these saved outputs. */
+  async _restore(wallet, saved = []) {
+    if (!saved.length) return [];
+    const mine = saved.map(o => cashuts.OutputData.deserialize(o));
+    const { outputs, signatures } = await wallet.mint.restore(
+      { outputs: mine.map(o => o.blindedMessage) });
+    await wallet.ensureOperableKeysets(signatures.map(s => s.id));
+    return wallet.createMeltChangeProofs(
+      outputs.map(({ B_ }) => mine.find(o => o.blindedMessage.B_ === B_)), signatures);
+  }
+
+  // -------------------------------------------------------- tokens
+
+  _ticketFor(event) {
+    if (event.price?.unit !== "sat") throw new Error(t("sat_only"));
+    return { eventKey: `${event.kind}:${event.pubkey}:${event.d}`, title: event.title,
+             start: event.start, amount: event.price.amount, unit: "sat" };
+  }
+
+  _encode(mint, proofs, ticket) {
+    return cashuts.getEncodedToken({ mint, proofs, unit: "sat", memo: ticket?.title },
+                                   { removeDleq: true });
+  }
+
+  /** This token is worthless now, whoever redeemed it. */
+  _used(data, token) {
+    data.pending = data.pending.filter(p => p !== token);
+    for (const ticket of data.tickets) if (ticket.token === token) ticket.used = true;
   }
 }

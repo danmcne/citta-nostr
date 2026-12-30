@@ -8,13 +8,13 @@
   ],
   "defaultLanguage": "it",
   "communityTag": "bari",
+  "timezone": "Europe/Rome",
   "relays": [
     "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://relay.nostr.band"
   ],
   "mints": [
-    "http://localhost:3338",
     "https://testnut.cashu.space"
   ],
   "trustedPublishers": [
