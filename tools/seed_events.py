@@ -109,6 +109,7 @@ def build_org_events(sk: PrivateKey, city: dict, org: dict, now: datetime
             ["d", stable_d(city["id"], org["id"], str(i))],
             ["title", ev["title"]],
             ["start", str(start)],
+            ["D", str(start // 86400)],
             ["end", str(end)],
             ["location", f'{ev.get("venue", org["venue"])}, {city["name"]}'],
             ["g", geohash_encode(lat, lng, 9)],

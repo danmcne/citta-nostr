@@ -340,6 +340,31 @@ button.marker { padding: 0; z-index: 1; }
   margin: 0;
 }
 
+/* ----------------------------------------------------- Nostr publishing */
+
+#listing fieldset:not([hidden]) {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+#listing label:not(.a11y-check) { display: grid; gap: 4px; min-width: 0; font-size: 14px; }
+#listing :is(input:not([type="checkbox"]), select, textarea) {
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  font: inherit;
+  color: inherit;
+}
+#listing .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+#listing small { color: var(--ink-soft); overflow-wrap: anywhere; }
+#publish-result { white-space: pre-line; }
+#publisher .modal-head { gap: 10px; }
+
 /* ------------------------------------------------- wallet & modal */
 
 .wallet-open {

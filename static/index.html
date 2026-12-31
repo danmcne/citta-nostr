@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>città nostr — Bari</title>
-<link rel="stylesheet" href="/static/css/app.css?v=0.7.0">
+<link rel="stylesheet" href="/static/css/app.css?v=0.8.0">
 </head>
 <body>
 
@@ -25,6 +25,7 @@
 
 <main class="layout list-only">
   <aside class="sidebar">
+    <button class="primary" id="publish-open" data-i18n="publish" hidden></button>
     <section class="demo-intro" hidden>
       <strong data-i18n="demo_title"></strong>
       <p data-i18n="demo_hint"></p>
@@ -88,6 +89,43 @@
     </div>
   </section>
 </main>
+
+<dialog id="publisher" class="modal-card" aria-labelledby="publisher-title">
+  <div class="modal-head">
+    <h2 id="publisher-title" data-i18n="publish"></h2>
+    <form method="dialog"><button class="modal-close" data-i18n-label="close">×</button></form>
+  </div>
+  <p class="wallet-note" data-i18n="publish_help"></p>
+  <button class="primary" id="connect-signer" data-i18n="connect_signer"></button>
+  <form id="listing" hidden>
+    <fieldset>
+      <label><span data-i18n="listing"></span><select name="listing"></select></label>
+      <label><span data-i18n="listing_title"></span><input name="heading" required maxlength="200" pattern=".*\S.*"></label>
+      <label><span data-i18n="venue"></span><input name="venue" required pattern=".*\S.*"></label>
+      <div class="pair">
+        <label><span data-i18n="latitude"></span><input name="lat" type="number" step="any" min="-90" max="90"></label>
+        <label><span data-i18n="longitude"></span><input name="lng" type="number" step="any" min="-180" max="180"></label>
+      </div>
+      <button class="link-btn" type="button" id="use-centre" data-i18n="use_centre"></button>
+      <fieldset id="event-fields">
+        <small id="publisher-timezone"></small>
+        <label><span data-i18n="starts"></span><input name="start" type="datetime-local" step="1" required></label>
+        <label><span data-i18n="ends"></span><input name="end" type="datetime-local" step="1"></label>
+        <label><span data-i18n="price"></span><input name="price" type="number" min="1"></label>
+        <div class="a11y-filters"></div>
+      </fieldset>
+      <fieldset id="place-fields">
+        <label><span data-i18n="place_type"></span><select name="placeType"></select></label>
+        <label class="a11y-check"><input name="ecash" type="checkbox"><span data-i18n="accepts_ecash"></span></label>
+      </fieldset>
+      <label><span data-i18n="categories"></span><input name="categories"></label>
+      <label><span data-i18n="description"></span><textarea rows="3" name="description"></textarea></label>
+      <small id="publish-target"></small>
+      <button type="submit" class="primary" data-i18n="sign_publish"></button>
+    </fieldset>
+  </form>
+  <div class="wallet-msg" role="status" id="publish-result"></div>
+</dialog>
 
 <dialog id="event-details" class="modal-card" aria-labelledby="event-title">
   <div class="modal-head">
@@ -189,13 +227,14 @@
   </li>
 </template>
 
-<script src="/static/js/i18n.js?v=0.7.0"></script>
+<script src="/static/js/i18n.js?v=0.8.0"></script>
 <script src="/static/vendor/nostr-tools-2.27.0.js"></script>
 <script src="/static/vendor/cashu-ts-4.15.0.js"></script>
 <script src="/static/vendor/qrcode-generator-2.0.4.js"></script>
-<script src="/static/js/nostr.js?v=0.7.0"></script>
-<script src="/static/js/wallet.js?v=0.7.0"></script>
-<script src="/static/js/demo_mint.js?v=0.7.0"></script>
-<script src="/static/js/app.js?v=0.7.0"></script>
+<script src="/static/js/nostr.js?v=0.8.0"></script>
+<script src="/static/js/wallet.js?v=0.8.0"></script>
+<script src="/static/js/demo_mint.js?v=0.8.0"></script>
+<script src="/static/js/publish.js?v=0.8.0"></script>
+<script src="/static/js/app.js?v=0.8.0"></script>
 </body>
 </html>

@@ -85,6 +85,11 @@ def handle_event(db: sqlite3.Connection, city: dict, ev: dict,
     """Normalize and upsert one raw Nostr event. Returns True if stored."""
     if verify and not verify_event(ev):
         return False
+    tags = ev.get("tags")
+    if not isinstance(tags, list) or not all(isinstance(tag, list) for tag in tags):
+        return False
+    if not any(tag[:2] == ["t", city["communityTag"]] for tag in tags):
+        return False
     trusted = city.get("trustedPublishers") or []
     if trusted and ev.get("pubkey") not in trusted:
         return False
@@ -92,11 +97,12 @@ def handle_event(db: sqlite3.Connection, city: dict, ev: dict,
     if node is None:
         return False
     cur = db.execute(
-        "SELECT created_at FROM events WHERE kind=? AND pubkey=? AND d=?",
+        "SELECT created_at, id FROM events WHERE kind=? AND pubkey=? AND d=?",
         (node["kind"], node["pubkey"], node["d"]),
     )
     row = cur.fetchone()
-    if row and row[0] >= node["created_at"]:
+    if row and (row[0] > node["created_at"] or
+                (row[0] == node["created_at"] and row[1] <= node["id"])):
         return False  # we already have a newer (or same) version
     db.execute(
         """INSERT INTO events (id, city, kind, pubkey, d, created_at, title,

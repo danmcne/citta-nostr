@@ -1,4 +1,4 @@
-# città nostr — v0.7
+# città nostr — v0.8
 
 A city guide to **cultural events with first-class accessibility data**, built
 on Nostr, with tickets paid over Lightning. Bari is the reference city; any city
@@ -17,8 +17,8 @@ money. The same code can serve a real city: see "Running a real city".
 - **Money and signatures**: the standard libraries `cashu-ts` and `nostr-tools`,
   included in `static/vendor/`. The project has no cryptography of its own.
 
-The browser talks to relays **directly** over WebSocket; the server only has
-to serve static files and city profiles. The indexer is optional and powers
+The browser talks to relays **directly** over WebSocket. The server serves
+the app, city profiles and demo data. The indexer is optional and powers
 server-side search/geo queries later.
 
 ## Run it
@@ -35,22 +35,50 @@ Buy a ticket with practice money, use it at the door, try to use it twice, then
 cash out as the organiser would. Nothing is published, no payment is real, and
 reloading the page starts again. Only the map needs the internet.
 
-`/?city=bari` opens the live view instead. It reads public Nostr relays and uses
-the Cashu project's [public test mint](https://testnut.cashu.space), whose money
-is also fake. It shows no events until someone publishes some. To publish the
-demo dataset to the relays yourself:
+## Use it with other people
+
+Choose **Live** or open `/?city=bari`. Visitors need no account. This view
+uses public relays, so the listings depend on what people actually publish.
+The sample Bari feed is open to any signer. Its public test mint uses fake
+funds. Anyone can claim a name in an open feed.
+
+1. Open the same live city on two devices. The profiles must share a
+   `communityTag` and at least one reachable relay that accepts the post.
+2. On the organiser's device, enable a [NIP-07 browser signer](https://github.com/nostr-protocol/nips/blob/master/07.md).
+   Choose **Publish on Nostr** and **Connect signer**. The app asks the signer
+   for a public key and signatures. Never paste a private key into the page.
+3. Enter an event or place. Times are entered in the device time zone shown
+   on the form and displayed in the city's time zone. Pan the map beforehand
+   and choose **Use map centre**, or enter coordinates. Places require a point.
+4. **Sign and publish** sends the listing to the displayed relays. It can
+   remain public indefinitely. The form reports acceptance by each relay.
+   If a reply goes missing, retry without editing to resend the identical post.
+5. The second device should receive the listing without refreshing. Check the
+   time slider, category and accessibility filters. For a place, check the map
+   layers. Reconnect the signer to edit one of its listings in the current feed.
+   An edit keeps the original address and replaces the previous version.
+
+The bundled examples stay local. The separate `tools.seed_events` utility
+publishes publicly unless invoked with `--dry-run`. Its `--update-allowlist`
+option adds demo keys to the profile and can exclude real contributors.
+
+## Lightning testnet
+
+The default demo simulates payment entirely in the browser. To keep the
+example listings but request actual Bitcoin testnet invoices, supply the
+public HTTPS URL of a Cashu mint backed by a testnet Lightning node.
 
 ```bash
-python -m tools.seed_events --city bari --dry-run            # inspect first
-python -m tools.seed_events --city bari --update-allowlist   # publish + trust
+CITTANOSTR_TESTNET_MINT=https://mint.example uvicorn server.app:app --port 8400
 ```
 
-This is public: relays may keep the events forever. `--update-allowlist` writes
-the generated keys into `trustedPublishers` / `trustedPlaces` in the city
-profile, so the client shows them with a ✓. Keys persist in
-`data/demo_keys.json`, which Git ignores, so running it again *replaces* the
-published data. The demo content, including every coordinate, lives in
-`config/cities/bari.demo.json`.
+Replace the example URL. Open `/` and check for **Testnet**. Pay with a funded
+testnet Lightning wallet. The mint must allow browser requests from the site.
+This mode retains tickets in a separate testnet store across reloads. It never
+falls back to the practice mint. A public fake-money mint is insufficient for
+this test. The app checks the invoice network prefix, but only the operator
+can establish how the mint is backed. For a shared testnet city, configure
+its profile as described below.
 
 Optional — run the indexer (foundation for server-side search):
 
@@ -69,20 +97,19 @@ has no coordinates.
 
 ## Checks
 
-With the demo server running on port 8400, two scripts drive the app in Chrome.
-`test_events.js` browses, buys and uses a ticket. `test_wallet.js` breaks the
-connection to the mint at the worst moments and checks that no money is lost or
-invented. They block external requests and need Node.js, Chrome and
-`playwright-core` 1.51.1 (test only). To keep the browser driver outside the
-project, run this from the project root in a second terminal.
+With the default demo running on port 8400, these checks drive Chrome.
+They test a ticket from purchase through redemption, interrupt mint requests,
+and publish and edit signed listings between independent browser sessions over
+a loopback WebSocket relay. They use local test identities and no external
+services. Run from the project root in a second terminal with Node and Chrome.
 
 ```bash
 (
   driver=$(mktemp -d) || exit 1
   trap 'rm -rf -- "$driver"' EXIT
-  npm install --prefix "$driver" --ignore-scripts playwright-core@1.51.1 &&
+  npm install --prefix "$driver" --ignore-scripts playwright-core@1.51.1 ws@8 &&
     export NODE_PATH="$driver/node_modules" &&
-    node tools/test_events.js && node tools/test_wallet.js
+    node tools/test_events.js && node tools/test_wallet.js && node tools/test_nostr.js
 )
 ```
 
@@ -94,6 +121,7 @@ server/app.py             FastAPI: static files, the demo, /api/cities, /api/eve
 server/indexer.py         relay -> SQLite indexer (optional service)
 server/nostr_util.py      event id, geohash, NIP-52 parsing (stdlib only)
 static/                   the web client (index.html, css/, js/, vendor/)
+static/js/publish.js      event and place editor using a browser signer
 static/js/wallet.js       tickets and balance, on top of cashu-ts
 static/js/demo_mint.js    the demo's practice mint, which runs in the page
 tools/seed_events.py      sign + publish demo events
@@ -104,18 +132,27 @@ docs/EVENT_SCHEMA.md      the publishing convention organizations follow
 
 1. Copy `config/cities/bari.json` to `<id>.json` and change the id, names, map
    centre, bounds, relays, languages and `timezone`.
-2. **Empty `trustedPublishers` and `trustedPlaces`.** Bari's lists hold demo keys
-   whose secrets were published in this repository, so anyone can sign as them. Add the
-   public key of each organisation once you have confirmed it with them. While
-   the lists are empty, anyone can publish to the page.
-3. Set `mints` to a mint you run or trust (next section).
-4. Start it over HTTPS, with your city in place of the demo:
+   Give the city its own `communityTag` and use relays that allow local
+   organisations to write without an additional authentication challenge.
+2. Enter verified hex public keys in `trustedPublishers` for events and
+   `trustedPlaces` for places. **An empty list is open to everyone.** These
+   lists control the city's view. The relay has its own write policy.
+   Previous releases exposed the Bari demo keys. Never trust them.
+3. Set `mints` to an HTTPS mint you operate or trust. Set `lightningNetwork`
+   to `testnet` for a pilot and `mainnet` for Bitcoin. The sample profile's
+   `practice` setting and mint are only for fake money. All participants must
+   agree on a mint. A user of another mint cannot redeem the ticket here.
+   Testnet and mainnet have separate browser stores. Switching networks does
+   not migrate existing balances. Keep the original profile available until
+   outstanding tickets and balances have been settled.
+4. Put the server behind HTTPS and start it with your city as the default.
+   Replace `mycity` with the profile filename without the extension.
 
    ```bash
-   CITTANOSTR_CITY=<id> uvicorn server.app:app --port 8400
+   CITTANOSTR_CITY=mycity uvicorn server.app:app --port 8400
    ```
 
-Without HTTPS the events still show, but the wallet stays off.
+Outside localhost, HTTPS is required for publishing and the wallet.
 
 ### The mint
 
@@ -128,7 +165,8 @@ connections.
 **Whoever runs the mint holds the buyers' money** from the purchase until the
 organiser cashes out, and can lose it or refuse to pay. Depending on the country
 this may be a regulated activity, so take legal advice before using real money.
-Start with small amounts. This project has been tested with test money only.
+Before accepting money, check issuance, recovery, redemption and withdrawals
+with the intended operator. The bundled checks use simulated payments.
 
 ## Trust model
 
@@ -139,7 +177,7 @@ Every event is verified twice over before display:
    against the author pubkey. The browser does this with `nostr-tools`; the
    indexer does the same via coincurve. Invalid events are dropped and counted
    (`pool.rejected`, console warning).
-2. **Authorization** — if `trustedPublishers` / `trustedMerchants` in the
+2. **Authorization** — if `trustedPublishers` / `trustedPlaces` in the
    city profile are non-empty, only events/merchants signed by those pubkeys
    are accepted (client and indexer both enforce events; the client enforces
    merchants). Empty lists = open bootstrap mode. The seeder's
@@ -151,16 +189,12 @@ Every event is verified twice over before display:
    carry a `cittanostr` extension with the org's home venue and geohash —
    see `docs/EVENT_SCHEMA.md`.
 
-## Troubleshooting: stale relay data
+## Troubleshooting missing listings
 
-Relays never forget. If you published with an older seeder version you will
-see the *old* events (different keys, different d-tags) alongside or instead
-of the new data — symptoms: outdated titles, "Luoghi 0", no publisher names.
-Fix: re-run `python -m tools.seed_events --city bari --update-allowlist`.
-Populating the allow-lists automatically hides everything signed by the old
-throwaway keys, and the new deterministic d-tags keep future re-runs
-idempotent. Also hard-reload the browser (the HTML now carries `?v=`
-cache-busters on all assets, so this is only needed once).
+The relay counter measures connected sockets. A relay can still refuse a
+subscription or a write. Check the publication result, the city tag and the
+publisher's public key. If the relay refuses a write, use a relay that accepts
+the organiser's account. There is no need to seed the public relays.
 
 ## Tickets and money
 
@@ -180,12 +214,14 @@ A buyer who cannot attend can redeem the ticket into their own balance and cash
 out in the same way. The mint may charge small fees, so the organiser can receive
 slightly less than the price.
 
-Every operation is saved in the browser before the mint hears of it. If a reply
-is lost or the page is closed, the wallet asks the mint what happened the next
-time it opens, and never repeats a payment.
+The live wallet saves pending transfers before submitting them. If a reply
+is lost, reopen the wallet to check the mint's records before paying again.
 
 ## Known limitations
 
+- The editor supports timed events and places. It has no deletion or
+  moderation controls. Relays requiring NIP-42 authentication need separate
+  support. Each subscription requests up to 500 records per kind group.
 - A ticket is like cash: whoever copies it first can use it. Locking tickets to
   the organiser (NUT-11) would fix this.
 - Tickets and balance live only in the browser. Clearing its data deletes them.

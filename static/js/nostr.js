@@ -1,5 +1,5 @@
 // Città Nostr — Nostr relay pool + NIP-52 parsing.
-// Plain WebSocket, read-only. nostr-tools verifies every incoming event
+// Plain WebSocket, browser signer for publication. nostr-tools verifies every incoming event
 // (canonical id + BIP-340 signature) before it reaches the app; invalid events
 // are dropped.
 "use strict";
@@ -60,10 +60,11 @@ class RelayPool {
     ws.onmessage = (msg) => {
       let data;
       try { data = JSON.parse(msg.data); } catch { return; }
-      if (data[0] === "EVENT" && String(data[1]).startsWith(this.subId)) {
-        const ev = data[2];
-        this.ingest(ev, url);
-      }
+      if (!Array.isArray(data) || data[0] !== "EVENT") return;
+      const [, sub, ev] = data;
+      const filters = sub === this.subId ? this.filters :
+        sub === this.subId + "-p" && this.profileFilter ? [this.profileFilter] : [];
+      this.ingest(ev, url, filters);
     };
 
     ws.onclose = () => {
@@ -75,15 +76,49 @@ class RelayPool {
     ws.onerror = () => ws.close();
   }
 
-  ingest(ev, url) {
+  // A socket write is not a receipt. Keep the event id for retries when
+  // a relay might have stored the event but the reply never arrived.
+  async publish(ev) {
+    const results = await Promise.all(this.relays.map(url => new Promise(resolve => {
+      const ws = this.sockets.get(url);
+      if (ws?.readyState !== WebSocket.OPEN) {
+        resolve({ url, ok: false, reason: t("disconnected") });
+        return;
+      }
+      const finish = (ok, reason) => {
+        clearTimeout(timer);
+        ws.removeEventListener("message", receipt);
+        ws.removeEventListener("close", unknown);
+        resolve({ url, ok, reason });
+      };
+      const unknown = () => finish(false, t("no_receipt"));
+      const receipt = msg => {
+        let reply;
+        try { reply = JSON.parse(msg.data); } catch { return; }
+        if (reply?.[0] === "OK" && reply[1] === ev.id && typeof reply[2] === "boolean")
+          finish(reply[2], reply[3] || t("refused"));
+      };
+      const timer = setTimeout(unknown, 8000);
+      ws.addEventListener("message", receipt);
+      ws.addEventListener("close", unknown);
+      try { ws.send(JSON.stringify(["EVENT", ev])); } catch { unknown(); }
+    })));
+    if (results.some(r => r.ok)) this.ingest(ev, "publisher", this.filters);
+    return results;
+  }
+
+  ingest(ev, url, filters) {
     if (!ev || this.seenIds.has(ev.id)) return;
-    if (!NostrTools.verifyEvent(ev)) {
+    if (!Array.isArray(ev.tags) || ev.tags.some(tag =>
+        !Array.isArray(tag) || tag.some(v => typeof v !== "string")) ||
+        !Number.isSafeInteger(ev.created_at) || !NostrTools.verifyEvent(ev)) {
       this.rejected++;
       console.warn(`[cittanostr] dropped event with invalid id/signature ` +
                    `${String(ev.id).slice(0, 8)}… from ${url} ` +
                    `(${this.rejected} rejected total)`);
       return;
     }
+    if (filters && !NostrTools.matchFilters(filters, ev)) return;
     this.seenIds.add(ev.id);
     if (CALENDAR_KINDS.includes(ev.kind)) {
       const node = parseCalendarEvent(ev);
@@ -130,15 +165,16 @@ function parseCalendarEvent(ev) {
 
   let start, end = null;
   if (ev.kind === 31923) {
-    start = parseInt(startRaw, 10);
+    start = Number(startRaw);
     const endRaw = firstTag(tags, "end");
-    if (endRaw) end = parseInt(endRaw, 10);
+    if (endRaw) end = Number(endRaw);
   } else {
     start = Date.parse(startRaw + "T00:00:00Z") / 1000;
     const endRaw = firstTag(tags, "end");
     if (endRaw) end = Date.parse(endRaw + "T00:00:00Z") / 1000;
   }
-  if (!Number.isFinite(start)) return null;
+  const validTime = n => Number.isSafeInteger(n) && Math.abs(n) <= 8640000000000;
+  if (!validTime(start) || (end !== null && (!validTime(end) || end <= start))) return null;
 
   let lat = null, lng = null;
   const ghs = tagValues(tags, "g");
@@ -151,14 +187,14 @@ function parseCalendarEvent(ev) {
   let price = null;
   const priceTag = tags.find(tg => tg[0] === "price" && tg.length >= 2);
   if (priceTag) {
-    const amount = parseInt(priceTag[1], 10);
-    if (Number.isInteger(amount) && amount > 0) {
+    const amount = Number(priceTag[1]);
+    if (/^[0-9]+$/.test(priceTag[1]) && Number.isSafeInteger(amount) && amount > 0) {
       price = { amount, unit: priceTag[2] || "sat" };
     }
   }
 
   return {
-    id: ev.id,
+    tags: ev.tags, id: ev.id,
     pubkey: ev.pubkey,
     kind: ev.kind,
     d,
@@ -195,7 +231,7 @@ function parsePlace(ev) {
   }
   const mints = tagValues(tags, "ecash");
   return {
-    id: ev.id, pubkey: ev.pubkey, kind: ev.kind, d,
+    tags: ev.tags, id: ev.id, pubkey: ev.pubkey, kind: ev.kind, d,
     createdAt: ev.created_at,
     name,
     placeType,
@@ -214,9 +250,9 @@ function parseProfile(ev) {
   try {
     const c = JSON.parse(ev.content || "{}");
     return {
-      pubkey: ev.pubkey,
+      id: ev.id, pubkey: ev.pubkey,
       createdAt: ev.created_at,
-      name: c.name || c.display_name || null,
+      name: [c.name, c.display_name].find(v => typeof v === "string" && v) || null,
       about: c.about || "",
       meta: c.cittanostr || null,   // città nostr extension: city/role/venue/g
     };

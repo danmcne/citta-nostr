@@ -49,16 +49,22 @@ async function boot() {
                    `${state.city.name} — Città Nostr`;
 
   const demo = Array.isArray(state.city.demoEvents);
+  const testnet = state.city.lightningNetwork === "testnet";
+  if (testnet) {
+    document.querySelector(".demo-label").textContent = "Testnet";
+    document.querySelector(".demo-intro p").dataset.i18n = "testnet_hint";
+  }
   const switcher = document.getElementById("mode-switch");
   if (demo || CITY_ID === "bari") {
     switcher.hidden = false;
     switcher.href = demo ? "/?city=bari" : "/";
     switcher.dataset.i18n = demo ? "live" : "demo";
   }
-  document.querySelector(".demo-label").hidden = !demo;
+  document.querySelector(".demo-label").hidden = !demo && !testnet;
   document.querySelector(".demo-intro").hidden = !demo;
   document.getElementById("relay-status").hidden = demo;
-  document.getElementById("wallet-note").dataset.i18n = demo ? "demo_wallet" : "live_wallet";
+  document.getElementById("wallet-note").dataset.i18n = testnet ? "testnet_hint" :
+    demo ? "demo_wallet" : state.city.lightningNetwork === "practice" ? "fake_mint" : "live_wallet";
   applyStaticI18n();
 
   const wide = matchMedia("(min-width: 801px)").matches;
@@ -68,9 +74,10 @@ async function boot() {
   initScrubber();
   initLangToggle();
   initPlaceFilters();
-  if (window.isSecureContext) initWallet(demo);   // else events only, no wallet
+  if (window.isSecureContext) initWallet(demo && !testnet);   // else events only, no wallet
   loadMap();
   connectRelays();
+  if (!demo) initPublisher();
   if (demo && (state.pool.rejected || !state.nodes.size)) {
     document.querySelector(".demo-intro p").dataset.i18n = "demo_incomplete";
     applyStaticI18n();
@@ -151,14 +158,19 @@ function connectRelays() {
     state.city.demoEvents.forEach(ev => state.pool.ingest(ev, "/api/home"));
     return;
   }
+  const filter = (kinds, authors) => ({
+    kinds, "#t": [state.city.communityTag], limit: 500,
+    ...(authors?.length ? { authors } : {}),
+  });
   state.pool.subscribe([
-    { kinds: CALENDAR_KINDS, "#t": [state.city.communityTag], limit: 500 },
-    { kinds: [PLACE_KIND], "#t": [state.city.communityTag], limit: 500 },
+    filter(CALENDAR_KINDS, state.city.trustedPublishers),
+    filter([PLACE_KIND], trustedPlacesList()),
   ]);
   // If the allow-lists are populated we know whose profiles to fetch now;
   // otherwise authors are discovered from incoming events (see _wantProfile).
   const known = [...new Set([...(state.city.trustedPublishers || []),
                              ...trustedPlacesList()])];
+  known.forEach(key => _profileWanted.add(key));
   if (known.length) state.pool.requestProfiles(known);
 }
 
@@ -186,12 +198,19 @@ function trustedPlacesList() {
   return state.city.trustedPlaces || state.city.trustedMerchants || [];
 }
 
+// Independent clients must choose the same version even if different
+// relays deliver competing updates from the same second in reverse order.
+function supersedes(node, prev) {
+  return !prev || node.createdAt > prev.createdAt ||
+    (node.createdAt === prev.createdAt && node.id < prev.id);
+}
+
 function onPlaceNode(node) {
   const trusted = trustedPlacesList();
   if (trusted.length && !trusted.includes(node.pubkey)) return;
   const key = `${node.kind}:${node.pubkey}:${node.d}`;
   const prev = state.places.get(key);
-  if (prev && prev.createdAt >= node.createdAt) return;
+  if (!supersedes(node, prev)) return;
   state.places.set(key, node);
   _wantProfile(node.pubkey);
   queueRender();
@@ -199,7 +218,7 @@ function onPlaceNode(node) {
 
 function onProfileNode(node) {
   const prev = state.profiles.get(node.pubkey);
-  if (prev && prev.createdAt >= node.createdAt) return;
+  if (!supersedes(node, prev)) return;
   state.profiles.set(node.pubkey, node);
   queueRender();
 }
@@ -225,7 +244,7 @@ function onEventNode(node) {
 
   const key = eventKey(node);
   const prev = state.nodes.get(key);
-  if (prev && prev.createdAt >= node.createdAt) return; // older version
+  if (!supersedes(node, prev)) return; // older version
   state.nodes.set(key, node);
   _wantProfile(node.pubkey);
   queueRender();
@@ -344,7 +363,7 @@ function initWallet(demo) {
     state.wallet = new CashuWallet(state.city.mints,
       { request: state.demoMint.request, store: memoryStore() });
   } else {
-    state.wallet = new CashuWallet(state.city.mints);
+    state.wallet = new CashuWallet(state.city.mints, { network: state.city.lightningNetwork });
   }
   const modal = document.getElementById("wallet-modal");
   const open = document.getElementById("wallet-open");
@@ -710,7 +729,14 @@ function refreshEventDetails() {
 }
 
 function refreshPurchase(n) {
-  const { status, job, message } = purchases.get(eventKey(n)) || {};
+  const key = eventKey(n);
+  const old = purchases.get(key);
+  if (old?.status === "invoice" &&
+      (old.job.amount !== n.price?.amount || n.price?.unit !== "sat")) {
+    // Remove the obsolete QR. Keep the saved quote for recovery if already paid.
+    purchases.set(key, { status: "error", message: t("changed_price") });
+  }
+  const { status, job, message } = purchases.get(key) || {};
   const btn = details.querySelector(".buy-btn");
   const fromBalance = details.querySelector(".balance-btn");
   const msg = details.querySelector(".wallet-msg");
@@ -741,11 +767,15 @@ function refreshPurchase(n) {
     box.querySelector(".practice-pay").onclick = () => state.demoMint.pay(job.quote);
   }
   if (status === "invoice") {
+    const network = state.city.lightningNetwork;
+    const practice = network === "practice";
     box.querySelector(".invoice-text").textContent =
-      t(state.demoMint ? "invoice_demo" : "invoice_live")(job.amount);
+      t(practice ? "invoice_demo" : "invoice_live")(job.amount);
     box.querySelector(".practice-pay").hidden = !state.demoMint;
-    box.querySelector(".open-lightning").hidden = Boolean(state.demoMint);
-    box.querySelector(".mint-notice").textContent = job.notice;
+    box.querySelector(".open-lightning").hidden = practice;
+    const warning = network === "testnet" ? t("testnet_hint") :
+      !state.demoMint && practice ? t("fake_mint") : "";
+    box.querySelector(".mint-notice").textContent = [warning, job.notice].filter(Boolean).join(" ");
   }
 
   msg.className = "wallet-msg" + ({ done: " ok", error: " err" }[status] || "");
@@ -795,6 +825,7 @@ async function watchInvoice(key) {
     } catch (error) {
       purchase.message = explain(error);
     }
+    if (purchases.get(key) !== purchase) break;
     if (state.wallet.tickets().some(ticket => ticket.id === job.id)) {
       setPurchase(key, { status: "done" });
     } else if (!purchase.message && state.wallet.expired(job)) {
@@ -816,18 +847,22 @@ function renderPlaceMarkers() {
     if (state.ecashOnly && !m.acceptsEcash) continue;
     visibleCount++;
     wanted.add(key);
-    if (state.placeMarkers.has(key)) continue;
+    const old = state.placeMarkers.get(key);
+    if (old?.getElement().dataset.version === m.id + LANG) continue;
+    if (old) old.remove();
     const el = document.createElement("div");
+    el.dataset.version = m.id + LANG;
     el.className = "marker place" + (m.acceptsEcash ? " ecash" : "");
     el.textContent = PLACE_GLYPHS[m.placeType] || PLACE_GLYPHS.poi;
     el.setAttribute("role", "button");
-    el.setAttribute("aria-label", `${tPlace(m.placeType)}: ${m.name}`);
+
     const popup = new maplibregl.Popup({ offset: 16 })
       .setDOMContent(placePopupContent(m));
     const marker = new maplibregl.Marker({ element: el })
       .setLngLat([m.lng, m.lat])
       .setPopup(popup)
       .addTo(state.map);
+    el.setAttribute("aria-label", `${tPlace(m.placeType)}: ${m.name}`);
     state.placeMarkers.set(key, marker);
   }
   for (const [key, marker] of state.placeMarkers) {

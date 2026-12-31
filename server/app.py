@@ -12,6 +12,7 @@ import json
 import os
 import sqlite3
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.responses import FileResponse
@@ -23,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CITIES_DIR = ROOT / "config" / "cities"
 STATIC_DIR = ROOT / "static"
 
-app = FastAPI(title="Città Nostr", version="0.7.0")
+app = FastAPI(title="Città Nostr", version="0.8.0")
 LIVE_CITY = os.environ.get("CITTANOSTR_CITY")
 if not LIVE_CITY:
     from coincurve import PrivateKey
@@ -67,7 +68,14 @@ def home(response: Response) -> dict:
 
     city = get_city("bari")
     city["relays"] = []
-    city["mints"] = ["https://practice-mint.invalid"]   # runs in the page
+    testnet = os.environ.get("CITTANOSTR_TESTNET_MINT")
+    if testnet:
+        url = urlsplit(testnet)
+        if url.scheme != "https" or not url.hostname or url.username or url.query or url.fragment:
+            raise HTTPException(503, "CITTANOSTR_TESTNET_MINT needs an HTTPS mint URL")
+        city.update(mints=[testnet], lightningNetwork="testnet")
+    else:
+        city.update(mints=["https://practice-mint.invalid"], lightningNetwork="practice")
     path = CITIES_DIR / "bari.demo.json"
     try:
         dataset = json.loads(path.read_text())

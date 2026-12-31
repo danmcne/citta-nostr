@@ -128,6 +128,20 @@ async function scenarios() {
       ? { ...reply, request: cheat.invoice(2100) } : reply;
   } });
   check("no invoice above the price", /does not match/.test(await failure(greedy.requestTicket(event))));
+  // Network separation, using the practice mint as a transport test double.
+  const test = new CashuWallet([MINT], { network: "testnet", request: mint.request });
+  const main = new CashuWallet([MINT], { network: "mainnet", request: mint.request });
+  const testQuote = await test.requestTicket(event);
+  check("testnet quote isolated", [test.jobs().length, main.jobs().length], [1, 0]);
+  check("testnet quote rejected on mainnet", await failure(main.requestTicket(event)), t("wrong_network"));
+  check("mainnet payout rejected before any request", await failure(test.cashOut("lightning:lnbc10n1example")),
+        t("wrong_network"));
+  check("signet is not testnet", test.matchesNetwork("lntbs10n1example"), false);
+  check("regtest is not mainnet", main.matchesNetwork("lnbcrt10n1example"), false);
+  check("uppercase testnet", test.matchesNetwork(testQuote.request.toUpperCase()));
+  check("mainnet prefix", main.matchesNetwork("lnbc10n1example"));
+  check("mainnet quote rejected on testnet", test.matchesNetwork("lnbc10n1example"), false);
+  check("no job for a refused invoice", main.jobs().length, 0);
   return results;
 }
 

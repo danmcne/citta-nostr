@@ -11,9 +11,11 @@ accessibility vocabulary.
 | 31923 | time-based event (has start/end unix timestamps) |
 | 31922 | date-based event (all-day / multi-day, ISO dates) |
 
-Both are *parameterized replaceable*: the latest event with the same
-`(kind, pubkey, d)` wins. Publishing an update = publishing again with the
-same `d` tag.
+Both are addressable. The latest event with the same `(kind, pubkey, d)`
+wins. In a timestamp tie, keep the lexicographically lowest event id.
+The live editor signs timed events with the author's NIP-07 signer. Other
+clients can also publish by following [NIP-52](https://github.com/nostr-protocol/nips/blob/master/52.md)
+and including the city's community tag.
 
 ## Tags
 
@@ -21,6 +23,9 @@ same `d` tag.
 ["d",        "<stable-uuid>"]                  required — replaceability key
 ["title",    "Notte della Taranta a Bari"]     required
 ["start",    "1760713200"]                     required (31923: unix seconds)
+["D",        "20378"]                          UTC day number (start divided by 86400, rounded down)
+["start_tzid", "Europe/Rome"]                  optional IANA time zone
+["price",    "210", "sat"]                     optional ticket price in whole sat
 ["end",      "1760727600"]                     optional
 ["location", "Teatro Petruzzelli, Bari"]       human-readable place
 ["g",        "sr1n0..."]                       geohash (precision ≥ 7 recommended)

@@ -18,19 +18,21 @@ const DAY = 86400;
 // A payment that outlasts this stays saved and is checked again later.
 cashuts.setGlobalRequestOptions({ requestTimeout: 30000 });
 
-const browserStore = {
-  load() {
-    const data = JSON.parse(localStorage.getItem(WALLET_STORE_KEY));
-    if (data) return data;
-    // v1 kept unredeemed pasted tokens
-    const v1 = JSON.parse(localStorage.getItem(WALLET_STORE_KEY_V1));
-    return { pending: (v1?.tokens || []).map(token => token.encoded) };
-  },
-  save(data) {
-    localStorage.setItem(WALLET_STORE_KEY, JSON.stringify(data));
-    localStorage.removeItem(WALLET_STORE_KEY_V1);
-  },
-};
+function browserStore(key) {
+  return {
+    load() {
+      const data = JSON.parse(localStorage.getItem(key));
+      if (data || key !== WALLET_STORE_KEY) return data;
+      // v1 kept unredeemed pasted tokens
+      const v1 = JSON.parse(localStorage.getItem(WALLET_STORE_KEY_V1));
+      return { pending: (v1?.tokens || []).map(token => token.encoded) };
+    },
+    save(data) {
+      localStorage.setItem(key, JSON.stringify(data));
+      if (key === WALLET_STORE_KEY) localStorage.removeItem(WALLET_STORE_KEY_V1);
+    },
+  };
+}
 
 function memoryStore() {
   let saved = null;
@@ -55,11 +57,15 @@ class CashuWallet {
    * @param {object} [options]
    * @param {Function} [options.request]  replaces fetch() (the practice mint)
    * @param {object} [options.store]
+   * @param {string} [options.network]
    */
-  constructor(mints, { request, store = browserStore } = {}) {
+  constructor(mints, { request, store, network } = {}) {
     this.mints = (mints || []).map(trimUrl);
     this.request = request;
-    this.store = store;
+    this.network = network;
+    const key = network === "testnet" || network === "mainnet"
+      ? WALLET_STORE_KEY + "." + network : WALLET_STORE_KEY;
+    this.store = store || browserStore(key);
     this.opened = new Map();       // mint url -> cashu-ts Wallet
   }
 
@@ -113,12 +119,12 @@ class CashuWallet {
 
   tickets() { return this._data().tickets; }
   pending() { return this._data().pending; }
-  jobs() { return this._data().jobs; }
+  jobs() { return this._data().jobs.filter(job => this.mints.includes(job.mint)); }
 
   /** An unpaid invoice for this event at this price that can still be paid. */
   openInvoice(eventKey, amount) {
     return this.jobs().find(job => job.kind === "ticket" && job.ticket.eventKey === eventKey &&
-      job.amount === amount && !this.expired(job));
+      job.amount === amount && this.matchesNetwork(job.request) && !this.expired(job));
   }
 
   expired(job) { return Boolean(job.expiry) && job.expiry <= nowSeconds(); }
@@ -157,6 +163,18 @@ class CashuWallet {
 
   // -------------------------------------------------------- operations
 
+  // Check the whole human-readable prefix. Signet (lntbs) and regtest
+  // (lnbcrt) share the first letters of the other networks.
+  matchesNetwork(invoice) {
+    if (!this.network || this.network === "practice") return true;
+    const separator = invoice.lastIndexOf("1");
+    if (separator <= 0 || separator === invoice.length - 1) return false;
+    const prefix = invoice.slice(0, separator).toLowerCase();
+    const currency = /^(lnbc|lntb)(?:[1-9][0-9]*[munp]?)?$/.exec(prefix)?.[1];
+    return (this.network === "testnet" && currency === "lntb") ||
+           (this.network === "mainnet" && currency === "lnbc");
+  }
+
   /** Ask for a Lightning invoice. Returns the saved job; run() it until paid. */
   async requestTicket(event) {
     const ticket = this._ticketFor(event);
@@ -165,6 +183,7 @@ class CashuWallet {
       let wallet;
       try { wallet = await this._open(mint); } catch (error) { failure = error; continue; }
       const { quote, request, expiry } = await wallet.createMintQuoteBolt11(ticket.amount);
+      if (!this.matchesNetwork(request)) throw new Error(t("wrong_network"));
       return this._begin({ kind: "ticket", mint, quote, request, expiry,
                            amount: ticket.amount, ticket, notice: this._notice(wallet) });
     }
@@ -196,13 +215,14 @@ class CashuWallet {
   }
 
   async cashOut(invoice) {
+    const request = invoice.trim().replace(/^lightning:/i, "");
+    if (!this.matchesNetwork(request)) throw new Error(t("wrong_network"));
     const mint = this.mints.find(url => total(this._held(url)) > 0);
     if (!mint) throw new Error(t("wallet_empty"));
     const wallet = await this._open(mint);
     // Without NUT-08 the mint would keep whatever the inputs overpay.
     if (!wallet.getMintInfo().isSupported(8).supported) throw new Error(t("no_change"));
-    const quote = await wallet.createMeltQuoteBolt11(
-      invoice.trim().replace(/^lightning:/i, ""));
+    const quote = await wallet.createMeltQuoteBolt11(request);
     const held = this._held(mint);
     const reserve = quote.fee_reserve;
     const { send } = wallet.selectProofsToSend(held, quote.amount.add(reserve), true);
